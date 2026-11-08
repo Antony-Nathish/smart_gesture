@@ -4,6 +4,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 import tkinter as tk
 import webbrowser
 from tkinter import ttk, messagebox
@@ -43,6 +44,19 @@ RED_HOVER = "#bf2632"
 GREEN_HOVER = "#1e8e4d"
 PANEL_BORDER = "#76582f"
 CREATOR_EMAIL = "antonynathish@gmail.com"
+
+
+def _record_startup_error(component, error):
+    details = traceback.format_exc()
+    try:
+        with (APP_DIR / "startup-error.log").open("a", encoding="utf-8") as log:
+            log.write(
+                f"\n{'=' * 72}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"{component}: {error}\n{details}"
+            )
+    except OSError as log_error:
+        return f"{component}: {error} (Could not write startup-error.log: {log_error})"
+    return f"{component}: {error}"
 
 
 def load_settings():
@@ -100,7 +114,10 @@ class GestureWorker(threading.Thread):
         cap = None
         tracker = None
         mouse = None
+        startup_stage = "Gesture detection"
         try:
+            startup_stage = "Camera initialization"
+            self.events.put(("startup_stage", "Initializing camera"))
             mouse = MouseController()
             cap = cv2.VideoCapture(config.CAMERA_INDEX)
             if not cap.isOpened():
@@ -116,8 +133,13 @@ class GestureWorker(threading.Thread):
             except Exception:
                 pass
 
+            startup_stage = "Hand landmark model initialization"
+            self.events.put(("startup_stage", "Initializing hand landmark model"))
             tracker = HandTracker()
+            startup_stage = "Gesture detection initialization"
+            self.events.put(("startup_stage", "Starting gesture detection"))
             controller = GestureController(mouse, config.CAMERA_WIDTH, config.CAMERA_HEIGHT)
+            startup_stage = "Gesture detection runtime"
             fps = FPSCounter()
             last_telemetry = None
             self.events.put(("status", "RUNNING"))
@@ -158,35 +180,47 @@ class GestureWorker(threading.Thread):
                     self.events.put(("telemetry", telemetry))
                     last_telemetry = telemetry
         except Exception as exc:
-            self.events.put(("error", str(exc)))
+            self.events.put(("error", _record_startup_error(startup_stage, exc)))
         finally:
             try:
                 if mouse is not None:
                     try:
                         mouse.mouse_up()
                     except Exception as exc:
-                        self.events.put(("error", f"Could not release mouse button: {exc}"))
+                        self.events.put(("error", _record_startup_error(
+                            "Mouse release", exc,
+                        )))
                 if tracker is not None:
                     try:
                         tracker.close()
                     except Exception as exc:
-                        self.events.put(("error", f"Could not close hand tracker: {exc}"))
+                        self.events.put(("error", _record_startup_error(
+                            "Hand tracker cleanup", exc,
+                        )))
                 if cap is not None:
                     try:
                         cap.release()
                     except Exception as exc:
-                        self.events.put(("error", f"Could not release webcam: {exc}"))
+                        self.events.put(("error", _record_startup_error(
+                            "Camera cleanup", exc,
+                        )))
             finally:
                 self.events.put(("status", "STOPPED"))
 
 
-class GestureDashboard(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title("Gesture-Cursor | Dashboard")
-        self.geometry("1160x790")
-        self.minsize(760, 560)
-        self.configure(bg=BG)
+class GestureDashboard(tk.Frame):
+    def __init__(self, master=None, startup_callback=None):
+        self.root = master if master is not None else tk.Tk()
+        super().__init__(self.root, bg=BG)
+        self.pack(fill="both", expand=True)
+        self.startup_callback = startup_callback
+        self.startup_reported = False
+        self.startup_failure = None
+        self.dashboard_ready = False
+        self.root.title("Gesture-Cursor | Dashboard")
+        self.root.geometry("1160x790")
+        self.root.minsize(760, 560)
+        self.root.configure(bg=BG)
         self.settings = load_settings()
         apply_settings(self.settings)
         self.events = queue.Queue()
@@ -216,11 +250,50 @@ class GestureDashboard(tk.Tk):
         self.controls_status_value = None
         self.gesture_value = None
         self._styles()
+        self._build_loading_screen()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(60, self._poll_events)
+        if self.startup_callback:
+            self.startup_callback("STATUS|Dashboard loading")
+        self.after_idle(self.start_engine)
+
+    def _build_loading_screen(self):
+        self.loading_panel = tk.Frame(self, bg=BG)
+        self.loading_panel.place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(
+            self.loading_panel, text="SMART GESTURE", bg=BG, fg=GOLD,
+            font=("Segoe UI", 27, "bold"),
+        ).pack(pady=(0, 5))
+        tk.Label(
+            self.loading_panel, text="Preparing your gesture dashboard",
+            bg=BG, fg=MUTED, font=("Segoe UI", 11),
+        ).pack(pady=(0, 22))
+        self.loading_status = tk.Label(
+            self.loading_panel, text="Starting gesture detection",
+            bg=BG, fg=TEXT, font=("Segoe UI", 10),
+        )
+        self.loading_status.pack(pady=(0, 12))
+        self.loading_progress = ttk.Progressbar(
+            self.loading_panel, mode="indeterminate", length=300,
+        )
+        self.loading_progress.pack()
+        self.loading_progress.start(12)
+        self.loading_error = tk.Label(
+            self.loading_panel, text="", bg=BG, fg=RED,
+            font=("Segoe UI", 9), wraplength=420, justify="center",
+        )
+        self.loading_retry = self._action_button(
+            self.loading_panel, "RETRY", self.start_engine, GREEN, GREEN_HOVER,
+        )
+
+    def _show_dashboard(self):
+        if self.dashboard_ready:
+            return
+        self.dashboard_ready = True
+        self.loading_progress.stop()
+        self.loading_panel.destroy()
         self._build_shell()
         self.show_page("Dashboard")
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(60, self._poll_events)
-        self.after_idle(self.start_engine)
 
     def _styles(self):
         s = ttk.Style(self)
@@ -1081,6 +1154,10 @@ class GestureDashboard(tk.Tk):
             return
         if self.worker and self.worker.is_alive():
             return
+        if not self.dashboard_ready:
+            self.loading_status.configure(text="Starting gesture detection", fg=TEXT)
+            self.loading_error.configure(text="")
+            self.loading_retry.pack_forget()
         self.stop_event.clear()
         self.camera_error = False
         self.engine_status = "Stopped"
@@ -1118,24 +1195,51 @@ class GestureDashboard(tk.Tk):
         try:
             while True:
                 kind, data = self.events.get_nowait()
-                if kind == "status":
+                if kind == "startup_stage":
+                    if not self.dashboard_ready:
+                        self.loading_status.configure(text=data)
+                    if self.startup_callback and not self.startup_reported:
+                        self.startup_callback(f"STATUS|{data}")
+                elif kind == "status":
                     if data == "RUNNING":
                         self.engine_status = "Running"
                         self.camera_error = False
+                        self._show_dashboard()
+                        if self.startup_callback and not self.startup_reported:
+                            self.startup_reported = True
+                            self.root.deiconify()
+                            self.startup_callback("READY")
                         if self.camera_visible and self.photo is None:
                             self.preview.configure(text="Connecting to camera...")
                     else:
                         self.engine_status = "Stopped"
-                        if self.camera_visible and self.photo is None:
+                        if self.dashboard_ready and self.camera_visible and self.photo is None:
                             self.preview.configure(text="Camera unavailable" if self.camera_error else "Camera stopped")
+                        if self.startup_callback and not self.startup_reported and self.startup_failure:
+                            self.startup_callback(
+                                f"ERROR|Gesture engine|{self.startup_failure}"
+                            )
+                            self.closing = True
+                            self.root.destroy()
+                            return
                     self._refresh_dashboard_status()
                 elif kind == "error":
                     self.camera_error = True
-                    if self.camera_visible:
+                    if self.startup_callback and not self.startup_reported:
+                        if self.startup_failure is None:
+                            self.startup_failure = data
+                        continue
+                    if not self.dashboard_ready:
+                        self.loading_status.configure(text="Gesture detection could not start", fg=RED)
+                        self.loading_error.configure(text=data)
+                        self.loading_error.pack(pady=(12, 0))
+                        self.loading_retry.pack(pady=(12, 0))
+                    elif self.camera_visible:
                         self.preview.configure(image="", text="Camera unavailable")
                     self.engine_status = "Stopped"
                     self._refresh_dashboard_status()
-                    messagebox.showerror("Gesture engine error", data)
+                    if self.dashboard_ready:
+                        messagebox.showerror("Gesture engine error", data, parent=self.root)
                 elif kind == "telemetry":
                     self.current_gesture = data.get("action") or "Unknown"
                     if self.gesture_value is not None and self.gesture_value.winfo_exists():
@@ -1175,7 +1279,10 @@ class GestureDashboard(tk.Tk):
             if self.worker.is_alive():
                 self.after(50, self._wait_for_worker_shutdown)
                 return
-        self.destroy()
+        self.root.destroy()
+
+    def mainloop(self):
+        self.root.mainloop()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# SMART GESTURE 🤚
+# SMART GESTURE
 ### Hand Gesture Controlled Desktop Application
 
 Control your computer using natural hand movements with real-time computer vision and hand tracking.
@@ -302,10 +302,19 @@ pip install -r requirements.txt
 ### Step 6: Run the Application
 
 ```bash
-python main.py
+run.bat
 ```
 
-Alternatively, use the provided `run.bat` file if available.
+The launcher shows startup progress while it checks or installs dependencies
+in `.venv`, loads the hand landmark model, and verifies camera access. The
+application then continues in its loading view and transitions to the Dashboard
+in the same application window when gesture detection is ready. If startup
+fails, use **Retry** or **Exit**. Detailed errors are saved to
+`setup-launcher.log`, `setup-install.log`, and `startup-error.log`.
+
+You can also run `python main.py` from a supported Python environment; it
+performs the same dependency and resource checks before transitioning the
+loading window into the application Dashboard.
 
 ---
 
